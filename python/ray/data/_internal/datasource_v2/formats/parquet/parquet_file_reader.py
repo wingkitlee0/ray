@@ -331,6 +331,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         schema: Optional[pa.Schema] = None,
         parquet_format_kwargs: Optional[Dict[str, Any]] = None,
         min_max_columns: Sequence[str] = (),
+        group_keys: Optional[Tuple[str, ...]] = None,
     ):
         """Initialize the Parquet reader.
 
@@ -362,6 +363,9 @@ class ParquetFileReader(FileReader, SupportsMetadata):
                 Row groups whose statistics give them are answered with rows
                 built from those statistics instead of being read; under a
                 filter, only fully matched row groups.
+            group_keys: Hive keys that define a read unit. When set, each
+                ``read`` yields its manifest, which holds one key group, as a
+                single block.
         """
         super().__init__(
             format=FileFormat.PARQUET,
@@ -391,6 +395,7 @@ class ParquetFileReader(FileReader, SupportsMetadata):
         # Under a filter, the row groups of each file whose statistics may answer
         # ``min_max_columns``; set by each ``read``. ``None`` means all.
         self._min_max_row_groups: Optional[Dict[str, Set[int]]] = None
+        self._group_keys = group_keys
         # ``None`` until the first read sizes batches. Not an ``object()``
         # sentinel: a reader pickled before its first read would get a copy
         # that no longer compares identical to it.
@@ -966,6 +971,20 @@ class ParquetFileReader(FileReader, SupportsMetadata):
 
     @override
     def read(self, input_split: FileManifest) -> Iterator[pa.Table]:
+        """Yield the manifest's rows, as one block when ``group_keys`` is set.
+
+        The hive grouper emits whole key groups, and with ``group_keys`` it never
+        falls back, so every manifest holds all rows of one group. Merging its
+        tables into one block lets a block-level UDF see the group whole.
+        """
+        if self._group_keys is None:
+            yield from self._read_tables(input_split)
+            return
+        tables = list(self._read_tables(input_split))
+        if tables:
+            yield pa.concat_tables(tables, promote_options="default")
+
+    def _read_tables(self, input_split: FileManifest) -> Iterator[pa.Table]:
         """Answer runs the listing answered from the footer (see
         ``FileChunk.matched_rows``) from their row counts and folder values; read
         everything else."""

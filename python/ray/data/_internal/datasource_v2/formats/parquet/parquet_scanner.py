@@ -78,6 +78,9 @@ class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown):
     parquet_format_kwargs: Dict[str, Any] = field(default_factory=dict)
     # Columns whose min and max the reader may answer from row group statistics.
     min_max_columns: Tuple[str, ...] = ()
+    # Hive keys that define a read unit; the reader then emits each unit as one
+    # sorted block holding one key group. ``None`` leaves reads unchanged.
+    group_keys: Optional[Tuple[str, ...]] = None
     # The reader ``create_reader`` builds; a format whose files are Parquet
     # can substitute a subclass.
     reader_class: ClassVar[Type[ParquetFileReader]] = ParquetFileReader
@@ -189,4 +192,5 @@ class ParquetScanner(ArrowFileScanner, SupportsMinMaxPushdown):
             schema=self.schema,
             parquet_format_kwargs=dict(self.parquet_format_kwargs),
             min_max_columns=self.min_max_columns,
+            group_keys=self.group_keys,
         )
