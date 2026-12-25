@@ -10,9 +10,6 @@ import ray
 from ray.data._internal.datasource_v2.formats.parquet.parquet_datasource_v2 import (
     ParquetDatasourceV2,
 )
-from ray.data._internal.execution.operators.shuffle_operators.shuffle_map_operator import (  # noqa: E501
-    ShuffleMapOp,
-)
 from ray.data._internal.logical.optimizers import get_execution_plan
 from ray.data.context import ShuffleStrategy
 from ray.data.tests.conftest import *  # noqa: F401, F403
@@ -23,15 +20,16 @@ NUM_ROWS = 500
 
 def _has_shuffle(ds) -> bool:
     physical_plan, _ = get_execution_plan(ds._logical_plan)
+    # Either transport's group-by map; the disk one can be fused into another op.
     return any(
-        isinstance(op, ShuffleMapOp) for op in physical_plan.dag.post_order_iter()
+        "HashAggregateMap(" in op.name for op in physical_plan.dag.post_order_iter()
     )
 
 
-@pytest.fixture
-def shuffle_v2(restore_data_context):
+@pytest.fixture(params=[False, True], ids=["object_store", "disk"])
+def shuffle_v2(request, restore_data_context):
     restore_data_context.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
-    restore_data_context.use_disk_based_hash_shuffle = False
+    restore_data_context.use_disk_based_hash_shuffle = request.param
     return restore_data_context
 
 
@@ -102,3 +100,15 @@ def test_aggregate_output_matches_pandas_reference(
         expected.sort_values("k").reset_index(drop=True),
         check_dtype=False,
     )
+
+
+def test_aggregate_after_filter_keeps_large_groups_whole(
+    ray_start_regular_shared_2_cpus, shuffle_v2, hive_dir, key_grouped_read
+):
+    # Each group is several times the target block size, so a filter that shapes
+    # its output blocks would split the groups.
+    shuffle_v2.target_max_block_size = 1024
+    ds = ray.data.read_parquet(str(hive_dir)).filter(lambda row: row["v"] >= 0)
+    actual = ds.groupby("k").count().to_pandas()
+    assert sorted(actual["k"].astype(int)) == [0, 1, 2, 3]
+    assert set(actual["count()"]) == {3 * NUM_ROWS}

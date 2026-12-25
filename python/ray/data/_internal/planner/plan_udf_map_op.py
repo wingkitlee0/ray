@@ -42,6 +42,7 @@ from ray.data._internal.execution.operators.map_transformer import (
     RowMapTransformFn,
 )
 from ray.data._internal.execution.util import make_callable_class_single_threaded
+from ray.data._internal.logical.interfaces.partitioning import KeyGroupedPartitioning
 from ray.data._internal.logical.operators import (
     AbstractUDFMap,
     Filter,
@@ -148,6 +149,16 @@ class _MapActorContext:
         self.udf_map_asyncio_thread = thread
 
 
+def _keeps_blocks_whole(input_op: PhysicalOperator) -> bool:
+    """Whether a block-to-block map over ``input_op`` must not reshape its output.
+
+    ``KeyGroupedPartitioning`` promises that each key lives in one block. Shaping
+    the output to the target block size would split a large group's block, and a
+    group-by that skipped its shuffle would then see that key several times.
+    """
+    return isinstance(input_op.output_partitioning, KeyGroupedPartitioning)
+
+
 def plan_project_op(
     op: Project,
     physical_children: List[PhysicalOperator],
@@ -189,7 +200,9 @@ def plan_project_op(
         [
             BlockMapTransformFn(
                 _generate_transform_fn_for_map_block(_project_block),
-                disable_block_shaping=(len(op.exprs) == 0),
+                disable_block_shaping=(
+                    len(op.exprs) == 0 or _keeps_blocks_whole(input_physical_dag)
+                ),
                 output_block_size_option=OutputBlockSizeOption.of(
                     target_max_block_size=data_context.target_max_block_size,
                 ),
@@ -278,6 +291,7 @@ def plan_filter_op(
         init_fn = None
         transform_fn = BlockMapTransformFn(
             filter_block_fn,
+            disable_block_shaping=_keeps_blocks_whole(input_physical_dag),
             output_block_size_option=output_block_size_option,
         )
     else:
@@ -313,6 +327,7 @@ def plan_filter_op(
 
         transform_fn = BlockMapTransformFn(
             filter_udf_block_fn,
+            disable_block_shaping=_keeps_blocks_whole(input_physical_dag),
             output_block_size_option=output_block_size_option,
         )
 

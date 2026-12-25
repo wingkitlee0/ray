@@ -9,12 +9,6 @@ from ray.data._internal.execution.operators.map_transformer import (
     BlockMapTransformFn,
     MapTransformer,
 )
-from ray.data._internal.execution.operators.shuffle_operators.shuffle_map_operator import (  # noqa: E501
-    ShuffleMapOp,
-)
-from ray.data._internal.execution.operators.shuffle_operators.shuffle_reduce_operator import (  # noqa: E501
-    ShuffleReduceOp,
-)
 from ray.data._internal.logical.interfaces import (
     ClusteredDistribution,
     KeyGroupedPartitioning,
@@ -24,6 +18,7 @@ from ray.data._internal.logical.interfaces import (
 )
 from ray.data._internal.logical.operators import MapBatches, Repartition
 from ray.data._internal.logical.rules.eliminate_aggregate_shuffle import (
+    _SHUFFLE_REDUCE_OPS,
     _shuffle_ops_before,
 )
 from ray.data._internal.logical.rules.inherit_target_max_block_size import (
@@ -100,7 +95,7 @@ class EliminateMapGroupsShuffle(Rule):
         if not isinstance(map_op, MapOperator) or len(map_op.input_dependencies) != 1:
             return
         (reduce_op,) = map_op.input_dependencies
-        if not isinstance(reduce_op, ShuffleReduceOp):
+        if not isinstance(reduce_op, _SHUFFLE_REDUCE_OPS):
             return
         # Fused maps would be dropped with the reduce. Only a shuffle restored by
         # an earlier pass has one, and this rule doesn't run after that.
@@ -116,7 +111,7 @@ class EliminateMapGroupsShuffle(Rule):
             return
 
         shuffle_ops = _shuffle_ops_before(reduce_op)
-        if shuffle_ops is None or not isinstance(shuffle_ops[-1], ShuffleMapOp):
+        if shuffle_ops is None:
             return
         shuffle_map = shuffle_ops[-1]
         (source,) = shuffle_map.input_dependencies
@@ -139,13 +134,13 @@ class EliminateMapGroupsShuffle(Rule):
             and getattr(partitioning, "num_partitions", None) != repartition.num_outputs
         ):
             return
-        if not isinstance(source, ShuffleReduceOp):
+        if not isinstance(source, _SHUFFLE_REDUCE_OPS):
             # A key-grouped read: each group is already one sorted block, so
             # map_batches reads the read directly. Whole partitions can't be
             # asked of a read, so no SortPartition op is added.
             if not key_grouped:
                 return
-            self._bypass_shuffle(map_op, shuffle_map, reduce_op, source)
+            self._bypass_shuffle(map_op, (*shuffle_ops, reduce_op), source)
             return
 
         source.set_emit_whole_partitions()
@@ -175,19 +170,18 @@ class EliminateMapGroupsShuffle(Rule):
         source._output_dependencies.remove(shuffle_map)
         map_op._input_dependencies = [sort_op]
         sort_op._output_dependencies = [map_op]
-        for op in (shuffle_map, reduce_op):
+        for op in (*shuffle_ops, reduce_op):
             self._op_map.pop(op)
         self._op_map[sort_op] = repartition
 
     def _bypass_shuffle(
         self,
         map_op: MapOperator,
-        shuffle_map: PhysicalOperator,
-        reduce_op: PhysicalOperator,
+        shuffle_ops: Tuple[PhysicalOperator, ...],
         source: PhysicalOperator,
     ) -> None:
         """Connect ``source`` straight to ``map_op`` and drop the shuffle's ops."""
         source._output_dependencies = [map_op]
         map_op._input_dependencies = [source]
-        for op in (shuffle_map, reduce_op):
+        for op in shuffle_ops:
             self._op_map.pop(op)

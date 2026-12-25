@@ -7,16 +7,15 @@ import pyarrow.parquet as pq
 import pytest
 
 import ray
+from ray.data._internal.compute import ActorPoolStrategy
 from ray.data._internal.execution.interfaces import PhysicalOperator
-from ray.data._internal.execution.operators.shuffle_operators.shuffle_map_operator import (  # noqa: E501
-    ShuffleMapOp,
-)
 from ray.data._internal.datasource_v2.formats.parquet.parquet_datasource_v2 import (
     ParquetDatasourceV2,
 )
 from ray.data._internal.logical.optimizers import get_execution_plan
 from ray.data.context import ShuffleStrategy
 from ray.data.dataset import Dataset
+from ray.data.expressions import col
 from ray.data.tests.conftest import *  # noqa: F401, F403
 from ray.tests.conftest import *  # noqa: F401, F403
 
@@ -72,12 +71,10 @@ def _physical_ops(ds: Dataset) -> List[PhysicalOperator]:
 
 
 def _has_repartition_shuffle(ds: Dataset) -> bool:
-    # The join's own shuffle maps are named JoinShuffleMap*; only the group-by's
-    # hash repartition is named HashShuffleMap.
-    return any(
-        isinstance(op, ShuffleMapOp) and op.name.startswith("HashShuffleMap")
-        for op in _physical_ops(ds)
-    )
+    # The join's own shuffle maps are named [Disk]JoinShuffleMap*; only the
+    # group-by's hash repartition is named [Disk]HashShuffleMap. The disk one can
+    # be fused into the op before it, so look anywhere in the name.
+    return any("HashShuffleMap(" in op.name for op in _physical_ops(ds))
 
 
 def _has_sort_partition(ds: Dataset) -> bool:
@@ -91,10 +88,10 @@ def _assert_same_rows(actual: pd.DataFrame, expected: pd.DataFrame) -> None:
     pd.testing.assert_frame_equal(actual, expected, check_dtype=False)
 
 
-@pytest.fixture
-def shuffle_v2(restore_data_context):
+@pytest.fixture(params=[False, True], ids=["object_store", "disk"])
+def shuffle_v2(request, restore_data_context):
     restore_data_context.shuffle_strategy = ShuffleStrategy.SHUFFLE_V2
-    restore_data_context.use_disk_based_hash_shuffle = False
+    restore_data_context.use_disk_based_hash_shuffle = request.param
     return restore_data_context
 
 
@@ -228,3 +225,44 @@ def test_map_groups_read_output_matches_without_elimination(
     actual = _map_groups(ray.data.read_parquet(str(hive_dir)), ["k"]).to_pandas()
 
     _assert_same_rows(actual, expected)
+
+
+def _keep_row_cls() -> type:
+    # Defined here so Ray serializes it by value; workers can't import this module.
+    class KeepRow:
+        def __call__(self, row):
+            return row["lval"] >= 0
+
+    return KeepRow
+
+
+@pytest.mark.parametrize(
+    "transform",
+    [
+        lambda ds: ds.filter(lambda row: row["lval"] >= 0),
+        lambda ds: ds.filter(_keep_row_cls(), compute=ActorPoolStrategy(size=1)),
+        lambda ds: ds.with_column("extra", col("lval") + 1),
+    ],
+    ids=["filter", "actor_filter", "project"],
+)
+def test_map_groups_read_keeps_large_groups_whole(
+    ray_start_regular_shared_2_cpus, shuffle_v2, hive_dir, key_grouped_read, transform
+):
+    # Each group is several times the target block size, so an op between the read
+    # and the group-by that shapes its output blocks would split the groups.
+    shuffle_v2.target_max_block_size = 1024
+    ds = _map_groups(transform(ray.data.read_parquet(str(hive_dir))), ["k"])
+    assert not _has_repartition_shuffle(ds)
+
+    actual = ds.to_pandas()
+    assert sorted(actual["k"].astype(int)) == [0, 1, 2, 3]
+    assert set(actual["n"]) == {3 * NUM_ROWS}
+
+
+def test_map_groups_read_filter_drops_a_whole_group(
+    ray_start_regular_shared_2_cpus, shuffle_v2, hive_dir, key_grouped_read
+):
+    ds = ray.data.read_parquet(str(hive_dir)).filter(lambda row: int(row["k"]) != 1)
+    ds = _map_groups(ds, ["k"])
+    assert not _has_repartition_shuffle(ds)
+    assert sorted(ds.to_pandas()["k"].astype(int)) == [0, 2, 3]
