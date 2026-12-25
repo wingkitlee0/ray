@@ -147,3 +147,24 @@ def test_public_aggregate_read_matches_default_output(tmp_path, restore_data_con
         default,
         grouped,
     )
+
+
+@pytest.mark.parametrize("group_by", ["map_groups", "aggregate"])
+def test_oversized_group_fails_before_reading(tmp_path, grouping_enabled, group_by):
+    _write_hive(str(tmp_path), keys=("a", "b"))
+    DataContext.get_current().hive_key_read_grouping_max_group_bytes = 1
+    grouped = ray.data.read_parquet(str(tmp_path)).groupby("k")
+    ds = (
+        grouped.map_groups(lambda b: b)
+        if group_by == "map_groups"
+        else grouped.sum("v")
+    )
+    with pytest.raises(Exception, match="hive_key_read_grouping_max_group_bytes"):
+        ds.take_all()
+
+
+def test_max_group_bytes_none_disables_the_limit(tmp_path, grouping_enabled):
+    _write_hive(str(tmp_path), keys=("a", "b"))
+    DataContext.get_current().hive_key_read_grouping_max_group_bytes = None
+    ds = ray.data.read_parquet(str(tmp_path)).groupby("k").sum("v")
+    assert len(ds.take_all()) == 2

@@ -4,12 +4,20 @@ import pyarrow as pa
 
 from ray.data._internal.datasource_v2.interfaces.file_manifest import (
     PATH_COLUMN_NAME,
+    FileChunk,
     FileManifest,
+    sum_peak_decoded_memory_bytes,
 )
 from ray.data._internal.datasource_v2.interfaces.file_partitioner import (
     FilePartitioner,
 )
+from ray.data._internal.util import MiB
+from ray.data.block import CONSUMER_MEMORY_BYTES_METADATA_KEY
 from ray.data.datasource.partitioning import Partitioning, PathPartitionParser
+
+# A read task holds its whole group, plus a copy as the ops fused into it convert
+# or filter that group.
+_MEMORY_PER_GROUP_BYTE = 2
 
 
 def _nulls_first(
@@ -36,6 +44,11 @@ class HivePartitionGrouper(FilePartitioner):
     hive key. If no path carries a hive key, there is nothing to group by, so
     the rows go to ``fallback`` instead (when given), and this partitioner
     passes them through.
+
+    With ``group_keys``, a read task holds its whole group in memory. Each group
+    requests memory for its size, and one over ``max_group_bytes`` is an error.
+    Sizes are the decoded sizes the listing estimated for the columns read, or a
+    file's size on disk when there is no estimate.
     """
 
     def __init__(
@@ -43,6 +56,7 @@ class HivePartitionGrouper(FilePartitioner):
         partitioning: Partitioning,
         fallback: Optional[FilePartitioner] = None,
         group_keys: Optional[Tuple[str, ...]] = None,
+        max_group_bytes: Optional[int] = None,
     ):
         if group_keys is not None:
             if not group_keys:
@@ -57,6 +71,7 @@ class HivePartitionGrouper(FilePartitioner):
         self._parser = PathPartitionParser(partitioning)
         self._fallback = None if group_keys is not None else fallback
         self._group_keys = group_keys
+        self._max_group_bytes = max_group_bytes
         self._tables: List[pa.Table] = []
         self._groups: List[FileManifest] = []
         self._fallback_used = False
@@ -100,7 +115,51 @@ class HivePartitionGrouper(FilePartitioner):
 
         for key in sorted(rows_by_key, key=_nulls_first):
             rows = sorted(rows_by_key[key], key=lambda i: paths[i])
-            self._groups.append(FileManifest(table.take(rows)))
+            group = FileManifest(table.take(rows))
+            if self._group_keys is not None:
+                group = self._check_and_request_memory(key, group)
+            self._groups.append(group)
+
+    def _check_and_request_memory(
+        self, key: Tuple[Tuple[str, object], ...], group: FileManifest
+    ) -> FileManifest:
+        """Reject ``group`` if it is too large for one task, else return it with
+        its read task's memory estimate."""
+        chunks = [
+            None if metadata is None else FileChunk.from_metadata(metadata)
+            for metadata in group.file_chunk_metadatas
+        ]
+        # A chunk answered from metadata (a count) is never read.
+        size_bytes = sum(
+            (file_size or 0) if chunk is None else chunk.size_bytes
+            for chunk, file_size in zip(chunks, group.known_file_sizes)
+            if chunk is None or chunk.needs_read
+        )
+        if self._max_group_bytes is not None and size_bytes > self._max_group_bytes:
+            name = "/".join(f"{k}={v}" for k, v in key)
+            raise ValueError(
+                f"Partition {name} is about {size_bytes / MiB:,.0f} MiB in memory, "
+                "over the limit of "
+                f"{self._max_group_bytes / MiB:,.0f} MiB for a group-by that reads "
+                "each hive partition in one task. Set "
+                "`DataContext.enable_hive_key_read_grouping = False` to shuffle "
+                "instead. If your workers have the memory, raise "
+                "`DataContext.hive_key_read_grouping_max_group_bytes` and pass "
+                "`memory` to the read."
+            )
+
+        memory = size_bytes * _MEMORY_PER_GROUP_BYTE
+        if None not in chunks:
+            memory = max(memory, sum_peak_decoded_memory_bytes(chunks) or 0)
+        table = group.as_block()
+        return FileManifest(
+            table.replace_schema_metadata(
+                {
+                    **(table.schema.metadata or {}),
+                    CONSUMER_MEMORY_BYTES_METADATA_KEY: str(memory).encode(),
+                }
+            )
+        )
 
     def _key_of(self, path: str) -> Tuple[Tuple[str, str], ...]:
         values = self._parser(path)

@@ -74,7 +74,12 @@ class DeriveReadGroupKeys(Rule):
             (listing,) = read.input_dependencies
             if not isinstance(listing, ListFiles):
                 continue
-            grouper = _grouper_for(listing, read, keys)
+            grouper = _grouper_for(
+                listing,
+                read,
+                keys,
+                plan.context.hive_key_read_grouping_max_group_bytes,
+            )
             if grouper is not None:
                 targets[id(listing)] = grouper
                 keys_for_listing[id(listing)] = keys
@@ -131,7 +136,10 @@ def _read_below(group_by: LogicalOperator) -> Optional[ReadFiles]:
 
 
 def _grouper_for(
-    listing: ListFiles, read: ReadFiles, keys: Tuple[str, ...]
+    listing: ListFiles,
+    read: ReadFiles,
+    keys: Tuple[str, ...],
+    max_group_bytes: Optional[int],
 ) -> Optional[HivePartitionGrouper]:
     """A grouper by ``keys`` for ``listing``, or None to keep its partitioner."""
     # Exact type: other scanners have no ``group_keys``, and a subclass inherits the
@@ -152,4 +160,9 @@ def _grouper_for(
         # Already grouped at read time, by every hive key. That is correct for this
         # group-by only when the keys are exactly those.
         return None
-    return HivePartitionGrouper(partitioning, fallback=partitioner, group_keys=keys)
+    return HivePartitionGrouper(
+        partitioning,
+        fallback=partitioner,
+        group_keys=keys,
+        max_group_bytes=max_group_bytes,
+    )

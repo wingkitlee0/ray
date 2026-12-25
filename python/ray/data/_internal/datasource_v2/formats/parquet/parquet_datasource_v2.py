@@ -334,7 +334,12 @@ class ParquetDatasourceV2(FileDataSourceV2):
             )
 
             return HivePartitionGrouper(
-                self._partitioning, fallback=packer, group_keys=self._group_keys
+                self._partitioning,
+                fallback=packer,
+                group_keys=self._group_keys,
+                max_group_bytes=(
+                    DataContext.get_current().hive_key_read_grouping_max_group_bytes
+                ),
             )
         return packer
 

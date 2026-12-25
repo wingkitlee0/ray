@@ -229,6 +229,10 @@ DEFAULT_ENABLE_MAP_GROUPS_SHUFFLE_ELIMINATION = env_bool(
 DEFAULT_ENABLE_HIVE_KEY_READ_GROUPING = env_bool(
     "RAY_DATA_ENABLE_HIVE_KEY_READ_GROUPING", False
 )
+# Twice this fits the memory a one-CPU map task requests by default.
+DEFAULT_HIVE_KEY_READ_GROUPING_MAX_GROUP_BYTES = env_integer(
+    "RAY_DATA_HIVE_KEY_READ_GROUPING_MAX_GROUP_BYTES", 1024 * 1024 * 1024
+)
 
 DEFAULT_PARTIAL_AGGREGATION_MODE = os.environ.get(
     "RAY_DATA_PARTIAL_AGGREGATION_MODE", "estimate"
@@ -1089,6 +1093,17 @@ class DataContext:
             still sorted by key. Defaults to the
             ``RAY_DATA_ENABLE_MAP_GROUPS_SHUFFLE_ELIMINATION`` environment variable
             (``True`` when unset).
+        enable_hive_key_read_grouping: Whether a group-by on the partition keys of
+            a hive-partitioned Parquet read skips its shuffle by reading each
+            partition in one task. Defaults to the
+            ``RAY_DATA_ENABLE_HIVE_KEY_READ_GROUPING`` environment variable
+            (``False`` when unset).
+        hive_key_read_grouping_max_group_bytes: The largest group, in estimated
+            decoded bytes, ``enable_hive_key_read_grouping`` reads in one task. A
+            larger one fails the dataset before any data is read. ``None`` disables
+            the limit. Defaults to the
+            ``RAY_DATA_HIVE_KEY_READ_GROUPING_MAX_GROUP_BYTES`` environment
+            variable (1 GiB when unset).
         partial_aggregation_mode: Whether the map tasks of a ``SHUFFLE_V2``
             group-by pre-aggregate their input. ``"estimate"`` (default) makes
             each map task skip partial aggregation when its group keys are
@@ -1302,6 +1317,9 @@ class DataContext:
     # at plan time, so a following ``map_groups`` or ``aggregate`` skips its shuffle.
     # Off by default: it makes the listing a single task.
     enable_hive_key_read_grouping: bool = DEFAULT_ENABLE_HIVE_KEY_READ_GROUPING
+    hive_key_read_grouping_max_group_bytes: Optional[
+        int
+    ] = DEFAULT_HIVE_KEY_READ_GROUPING_MAX_GROUP_BYTES
     # Whether TopNRewriteRule turns sort().limit(k) into a Top-N (SHUFFLE_V2
     # only), and the largest k it applies to.
     enable_top_n_rewrite: bool = DEFAULT_ENABLE_TOP_N_REWRITE
