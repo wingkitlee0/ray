@@ -12,6 +12,7 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Sequence,
     Tuple,
     Union,
     cast,
@@ -30,9 +31,14 @@ from ray.data._internal.execution.operators.map_transformer import (
     CustomOpStatsReportFn,
     _noop_report_custom_op_stats,
 )
+from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_recovery import (  # noqa: E402,E501
+    may_emit,
+    wait_for_newer_tables,
+)
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (  # noqa: E402,E501
     ShuffleDiskError,
     ShuffleHandle,
+    ShuffleMapOutputLostError,
     _append_record,
     _compute_prefetch_layout,
     _counts_to_array,
@@ -44,12 +50,15 @@ from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runti
     _NodeTable,
     _order_by_map_id,
     _partition_input,
+    _PartitionInput,
     _PartitionWriter,
     _PwriteSink,
     _record_ends,
+    _RecordDigest,
     _RunTable,
     _write_run_index,
     disk_shuffle_dirs,
+    handle_to_anchor_block,
     handle_to_block,
 )
 
@@ -191,6 +200,7 @@ def _write_disk_shuffle_file(
         "node_id": node_id,
         "map_id": map_id,
         "attempt_token": attempt_token,
+        "digest": writer.digest,
         # Dense [num_partitions] row counts; empty-gating uses this, not nbytes.
         "num_rows": _counts_to_array(writer.rows_per_partition, num_partitions),
         # Dense [num_partitions] decoded tbl.nbytes; reduce memory estimates.
@@ -201,10 +211,21 @@ def _write_disk_shuffle_file(
     }
 
 
+def _handle_and_anchor_blocks(
+    handle: ShuffleHandle, report_custom_op_stats: CustomOpStatsReportFn
+) -> Iterator[Block]:
+    """Yield a map task's handle block, then its anchor block, which stands for
+    no rows."""
+    yield handle_to_block(handle)
+    report_custom_op_stats(BlockStatsOverride(num_rows=0, size_bytes=0))
+    yield handle_to_anchor_block(handle)
+
+
 class DiskShuffleWriteFn:
     """Block transform that closes a disk-shuffle map task: partition the
     task's blocks, append them to the node's per-partition files, and yield
-    the handle block (``handle_to_block``).
+    the handle block (``handle_to_block``) and the anchor block
+    (``handle_to_anchor_block``).
 
     The handle block is a one-row stand-in for the rows written to the files,
     so the writer reports those rows and their decoded bytes as the block's
@@ -260,7 +281,7 @@ class DiskShuffleWriteFn:
                 size_bytes=int(handle["decoded_bytes"].sum()),
             )
         )
-        yield handle_to_block(handle)
+        yield from _handle_and_anchor_blocks(handle, report_custom_op_stats)
 
 
 def _sort_run_chunk_rows(
@@ -368,6 +389,7 @@ def _write_disk_sort_run(
     path = os.path.join(out_dir, f"run_{map_id}_{attempt_token:016x}.shf")
     chunk_index: List[Tuple[int, int]] = []
     chunk_starts: List[int] = []
+    digest = _RecordDigest()
     if run is not None:
         rows_per_chunk = _sort_run_chunk_rows(
             run.num_rows, run.nbytes, num_partitions, max_chunk_bytes
@@ -377,6 +399,7 @@ def _write_disk_sort_run(
         for start in range(0, run.num_rows, rows_per_chunk):
             chunk = run.slice(start, rows_per_chunk)
             buf = _encode_shard(chunk, compression, combine_native_ok)
+            digest.update(0, buf)
             chunk_index.append(_append_record(path, map_id, attempt_token, buf))
             chunk_starts.append(start)
 
@@ -402,6 +425,7 @@ def _write_disk_sort_run(
         "node_id": node_id,
         "map_id": map_id,
         "attempt_token": attempt_token,
+        "digest": digest.hexdigest(),
         "schema": output_schema,
         "key_sample": key_sample,
         "run_num_rows": num_rows,
@@ -412,7 +436,7 @@ def _write_disk_sort_run(
 class DiskSortRunWriteFn:
     """Block transform that closes a disk sort map task: sort the task's
     blocks, write the run to its own file in chunk records, and yield the
-    handle block (``handle_to_block``). See ``_write_disk_sort_run``.
+    handle and anchor blocks. See ``_write_disk_sort_run``.
     """
 
     def __init__(
@@ -459,7 +483,7 @@ class DiskSortRunWriteFn:
                 size_bytes=int(handle["run_decoded_bytes"]),
             )
         )
-        yield handle_to_block(handle)
+        yield from _handle_and_anchor_blocks(handle, report_custom_op_stats)
 
 
 @ray.remote  # pyrefly: ignore[no-matching-overload]
@@ -474,6 +498,8 @@ def _disk_shuffle_reduce_task(
     map_task_context: Optional["TaskContext"],
     data_context: Optional["DataContext"],
     emit_empty_partition: bool = True,
+    recovery_coordinator: Optional["ray.actor.ActorHandle"] = None,
+    announce_output: bool = False,
 ) -> Generator[Union[Block, bytes], None, None]:
     """Reduce stage: fetch this partition's shards from every mapper node (over
     Arrow Flight, or straight from disk for this task's own node), run
@@ -486,6 +512,10 @@ def _disk_shuffle_reduce_task(
     records into this partition's ``reduce_p{partition_id}.bin`` at
     pre-assigned offsets, and this generator ``pread``-decodes each region as
     its future completes.
+
+    If a mapper node turns out to be lost, the task drops what it fetched, gets
+    new tables from ``recovery_coordinator`` once the node's map tasks were
+    replayed, and fetches again. It emits nothing before the fetch is complete.
 
     Args:
         *tables_by_input: One node table per upstream input (one for
@@ -504,16 +534,20 @@ def _disk_shuffle_reduce_task(
             no shards yields one schema-typed empty block. Aggregations pass
             False (the mappers' pre-finalize schema would conflict with
             finalized partitions). Multi-input reduces always run reduce_fn.
+        recovery_coordinator: The shuffle's ``ShuffleRecoveryCoordinator``, or
+            None to fail when a mapper node is lost.
+        announce_output: Whether to ask the coordinator before the first block
+            (``ShuffleRecoveryCoordinator.may_emit``).
+
+    Yields:
+        Union[Block, bytes]: Each output block, then its pickled metadata.
     """
     start_time_s = time.perf_counter()
 
     num_inputs = len(tables_by_input)
-    inputs = [_partition_input(table, partition_id) for table in tables_by_input]
-    sources_by_input: List[List[Any]] = [inp.sources for inp in inputs]
-    schemas_by_input: List[Optional[pa.Schema]] = [inp.schema for inp in inputs]
-    output_schema: Optional[pa.Schema] = next(
-        (s for s in schemas_by_input if s is not None), None
-    )
+    # From the tables of the epoch the output is computed from; set by
+    # ``_fetch_consistently``.
+    schemas_by_input: List[Optional[pa.Schema]] = [None] * num_inputs
 
     def _with_typed_empty_inputs(
         tables_by_input: List[List[pa.Table]],
@@ -576,8 +610,8 @@ def _disk_shuffle_reduce_task(
         def _no_input_blocks():
             if not emit_empty_partition:
                 return
-            assert output_schema is not None
-            yield _create_empty_table(output_schema)
+            assert schemas_by_input[0] is not None
+            yield _create_empty_table(schemas_by_input[0])
 
     else:
 
@@ -587,9 +621,12 @@ def _disk_shuffle_reduce_task(
                 _with_typed_empty_inputs([[] for _ in range(num_inputs)]),
             )
 
-    if not any(sources_by_input):
-        yield from _emit_blocks(_no_input_blocks())
-    else:
+    def _fetch(inputs: List[_PartitionInput]) -> List[List[pa.Table]]:
+        """Fetch and decode the partition: one table list per input, ordered by
+        map id."""
+        sources_by_input: List[List[Any]] = [inp.sources for inp in inputs]
+        if not any(sources_by_input):
+            return [[] for _ in inputs]
         shuffle_id = next(s for srcs in sources_by_input for s in srcs).shuffle_id
         _, staging_dir = disk_shuffle_dirs(shuffle_id)
         os.makedirs(staging_dir, exist_ok=True)
@@ -603,151 +640,154 @@ def _disk_shuffle_reduce_task(
             for inp, groups in zip(inputs, groups_by_input)
             for _ in groups
         ]
+        # Fetch each source region in parallel, pwrite at pre-assigned offsets
+        # into this partition's staging file (disjoint → lock-free). Buffered
+        # pwrite lands in page cache so the decode-side ``pread``s hit cache.
+        total_size, base_offsets, node_sizes = _compute_prefetch_layout(flat_groups)
 
+        # One slot per fetch group so regions decode as they land;
+        # _order_by_map_id restores map task order afterwards.
+        records_by_group: List[List[Tuple[int, pa.Table]]] = [[] for _ in flat_groups]
+        # Codec from data_context.shuffle_compression (same field the map used).
+        compression = (
+            data_context if data_context is not None else DataContext.get_current()
+        ).shuffle_compression
+
+        # O_RDWR: same fd serves ``os.pwrite`` from fetch threads AND
+        # ``os.pread`` from decode. Plain file I/O (no ``pa.memory_map``).
+        fd = os.open(prefetch_file, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
         try:
-            # Fetch each source region in parallel, pwrite at pre-assigned offsets
-            # into this partition's staging file (disjoint → lock-free). Buffered
-            # pwrite lands in page cache so the decode-side ``pread``s hit cache.
-            total_size, base_offsets, node_sizes = _compute_prefetch_layout(flat_groups)
-
-            # One slot per fetch group so regions decode as they land;
-            # _order_by_map_id restores map task order afterwards.
-            records_by_group: List[List[Tuple[int, pa.Table]]] = [
-                [] for _ in flat_groups
-            ]
-            output_buffer: Optional[BlockOutputBuffer] = None
-            # Codec from data_context.shuffle_compression (same field the map used).
-            _compression = (
-                data_context if data_context is not None else DataContext.get_current()
-            ).shuffle_compression
-
-            def _flush(tables_by_input: List[List[pa.Table]]):
-                """Call reduce_fn on ``tables_by_input`` and yield reshaped raw blocks.
-
-                Fused map / stats are applied downstream of ``_reduce_output_blocks``.
-                """
-                nonlocal output_buffer
-                if output_buffer is None and target_max_block_size is not None:
-                    output_buffer = BlockOutputBuffer(
-                        OutputBlockSizeOption.of(
-                            target_max_block_size=target_max_block_size,
-                        )
-                    )
-                tables_by_input = _with_typed_empty_inputs(tables_by_input)
-                for block in reduce_fn(partition_id, tables_by_input):
-                    if output_buffer is None:
-                        # target_max_block_size=None: emit blocks as-is.
-                        yield block
-                    else:
-                        output_buffer.add_block(block)
-                        while output_buffer.has_next():
-                            yield output_buffer.next()
-
-            def _reduce_output_blocks():
-                # O_RDWR: same fd serves ``os.pwrite`` from fetch threads AND
-                # ``os.pread`` from decode. Plain file I/O (no ``pa.memory_map``).
-                fd = os.open(prefetch_file, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+            if total_size > 0:
                 try:
-                    if total_size > 0:
-                        try:
-                            os.posix_fallocate(  # pyrefly: ignore[missing-attribute]
-                                fd, 0, total_size
-                            )  # Linux only
-                        except AttributeError:
-                            # posix_fallocate not on this platform (macOS /
-                            # Windows / minimal Python). Fall back to sparse
-                            # ftruncate; pwrite allocates blocks on demand and
-                            # will surface a real ENOSPC if the disk fills.
-                            os.ftruncate(fd, total_size)
-                        except OSError as e:
-                            if _is_disk_exhausted(e):
-                                raise ShuffleDiskError(
-                                    f"Disk exhausted pre-allocating {total_size} "
-                                    f"bytes for {prefetch_file}: {e}"
-                                ) from e
-                            raise
+                    os.posix_fallocate(  # pyrefly: ignore[missing-attribute]
+                        fd, 0, total_size
+                    )  # Linux only
+                except AttributeError:
+                    # posix_fallocate not on this platform (macOS /
+                    # Windows / minimal Python). Fall back to sparse
+                    # ftruncate; pwrite allocates blocks on demand and
+                    # will surface a real ENOSPC if the disk fills.
+                    os.ftruncate(fd, total_size)
+                except OSError as e:
+                    if _is_disk_exhausted(e):
+                        raise ShuffleDiskError(
+                            f"Disk exhausted pre-allocating {total_size} "
+                            f"bytes for {prefetch_file}: {e}"
+                        ) from e
+                    raise
 
-                    n_threads = min(len(flat_groups), max(1, fetch_threads))
-                    work = list(
-                        zip(
-                            range(len(flat_groups)),
-                            base_offsets,
-                            node_sizes,
-                            flat_groups,
-                        )
-                    )
-                    # Randomize submission order per reducer (seeded by partition_id →
-                    # deterministic/retry-stable) so concurrent fan-in spreads evenly
-                    # across file servers. Disjoint offsets make reordering safe.
-                    if work:
-                        random.Random(partition_id).shuffle(work)
+            n_threads = min(len(flat_groups), max(1, fetch_threads))
+            work = list(
+                zip(range(len(flat_groups)), base_offsets, node_sizes, flat_groups)
+            )
+            # Randomize submission order per reducer (seeded by partition_id →
+            # deterministic/retry-stable) so concurrent fan-in spreads evenly
+            # across file servers. Disjoint offsets make reordering safe.
+            random.Random(partition_id).shuffle(work)
 
-                    local_node_id = ray.get_runtime_context().get_node_id()
-                    with ThreadPoolExecutor(max_workers=n_threads) as ex:
-                        futs = {
-                            ex.submit(
-                                _fetch_members,
-                                _PwriteSink(fd, base),
-                                group.shuffle_id,
-                                group.node_id,
-                                group.members,
-                                local_node_id,
-                            ): (base, size, group_idx)
-                            for group_idx, base, size, group in work
-                        }
-                        for fut in as_completed(futs):
-                            fut.result()
-                            base, size, group_idx = futs[fut]
-                            if size > 0:
-                                records_by_group[group_idx] = _decode_records(
-                                    fd,
-                                    base,
-                                    size,
-                                    committed_token_by_map_id_by_group[group_idx],
-                                    _compression,
-                                )
-
-                    # Decoded: unlink now so the kernel drops its dirty pages.
-                    decoded_fd, fd = fd, -1
-                    os.close(decoded_fd)
-                    try:
-                        os.unlink(prefetch_file)
-                    except OSError:
-                        pass
-
-                    accum_tables_by_input: List[List[pa.Table]] = []
-                    start = 0
-                    for inp, groups in zip(inputs, groups_by_input):
-                        end = start + len(groups)
-                        if inp.key_range is None:
-                            tables = _order_by_map_id(records_by_group[start:end])
-                        else:
-                            records = [
-                                rec
-                                for group in records_by_group[start:end]
-                                for rec in group
-                            ]
-                            records.sort(key=lambda rec: rec[0])
-                            tables = inp.key_range.trim_records(records)
-                        accum_tables_by_input.append(tables)
-                        start = end
-                    # Chunks that trim to nothing leave an empty partition,
-                    # the same as one with no sources.
-                    if any(accum_tables_by_input):
-                        yield from _flush(accum_tables_by_input)
-                    else:
-                        yield from _no_input_blocks()
-                    if output_buffer is not None:
-                        output_buffer.finalize()
-                        yield from output_buffer.iter_ready_blocks()
-                finally:
-                    if fd >= 0:
-                        os.close(fd)
-
-            yield from _emit_blocks(_reduce_output_blocks())
+            local_node_id = ray.get_runtime_context().get_node_id()
+            with ThreadPoolExecutor(max_workers=n_threads) as ex:
+                futs = {
+                    ex.submit(
+                        _fetch_members,
+                        _PwriteSink(fd, base),
+                        group.shuffle_id,
+                        group.node_id,
+                        group.members,
+                        local_node_id,
+                    ): (base, size, group_idx)
+                    for group_idx, base, size, group in work
+                }
+                try:
+                    for fut in as_completed(futs):
+                        fut.result()
+                        base, size, group_idx = futs[fut]
+                        if size > 0:
+                            records_by_group[group_idx] = _decode_records(
+                                fd,
+                                base,
+                                size,
+                                committed_token_by_map_id_by_group[group_idx],
+                                compression,
+                            )
+                except BaseException:
+                    # Don't fetch the rest just to throw it away.
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    raise
         finally:
-            # Unlink this reducer's own file.
+            # Unlink this reducer's own file as soon as it is decoded, so the
+            # kernel drops its dirty pages.
+            os.close(fd)
             try:
                 os.unlink(prefetch_file)
             except OSError:
                 pass
+
+        tables_by_input: List[List[pa.Table]] = []
+        start = 0
+        for inp, groups in zip(inputs, groups_by_input):
+            end = start + len(groups)
+            if inp.key_range is None:
+                tables = _order_by_map_id(records_by_group[start:end])
+            else:
+                records = [
+                    rec for group in records_by_group[start:end] for rec in group
+                ]
+                records.sort(key=lambda rec: rec[0])
+                tables = inp.key_range.trim_records(records)
+            tables_by_input.append(tables)
+            start = end
+        return tables_by_input
+
+    def _fetch_consistently() -> List[List[pa.Table]]:
+        """Fetch the partition with the tables of a single epoch, moving on to
+        a newer one when a mapper node is lost or the epoch's data is
+        superseded."""
+        nonlocal schemas_by_input
+        epoch = 0
+        tables: Sequence[Union[_NodeTable, _RunTable]] = tables_by_input
+        while True:
+            lost = None
+            try:
+                inputs = [_partition_input(table, partition_id) for table in tables]
+                fetched = _fetch(inputs)
+            except ShuffleMapOutputLostError as e:
+                if recovery_coordinator is None:
+                    raise
+                lost = e
+            else:
+                if (
+                    recovery_coordinator is None
+                    or not announce_output
+                    or may_emit(recovery_coordinator, epoch)
+                ):
+                    schemas_by_input = [inp.schema for inp in inputs]
+                    return fetched
+            epoch, tables = wait_for_newer_tables(recovery_coordinator, epoch, lost)
+
+    def _reduce_output_blocks():
+        """Call reduce_fn on the partition and yield reshaped raw blocks. Fused
+        map / stats are applied downstream (``_emit_blocks``)."""
+        fetched = _fetch_consistently()
+        # Chunks that trim to nothing leave an empty partition, the same as
+        # one with no sources.
+        if not any(fetched):
+            yield from _no_input_blocks()
+            return
+        blocks = reduce_fn(partition_id, _with_typed_empty_inputs(fetched))
+        del fetched
+        if target_max_block_size is None:
+            # Emit blocks as-is.
+            yield from blocks
+            return
+        output_buffer = BlockOutputBuffer(
+            OutputBlockSizeOption.of(target_max_block_size=target_max_block_size)
+        )
+        for block in blocks:
+            output_buffer.add_block(block)
+            while output_buffer.has_next():
+                yield output_buffer.next()
+        output_buffer.finalize()
+        yield from output_buffer.iter_ready_blocks()
+
+    yield from _emit_blocks(_reduce_output_blocks())

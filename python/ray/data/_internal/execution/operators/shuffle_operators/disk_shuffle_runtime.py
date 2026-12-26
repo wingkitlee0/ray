@@ -3,6 +3,7 @@ ShuffleFileServer actor, prefetch layout, error hierarchy. Imported by the
 map/reduce task bodies in ``disk_shuffle_tasks``."""
 
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ import tempfile
 import threading
 import time
 import uuid
+import zlib
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -60,6 +62,7 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 if TYPE_CHECKING:
     from ray.data._internal.planner.exchange.sort_task_spec import SortKey
+    from ray.data.block import BlockMetadata
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +185,9 @@ class ShuffleHandle(TypedDict, total=False):
     decoded_bytes: "np.ndarray"  # shape [num_partitions], int64
     shuffle_id: str
     node_id: str
+    # Digest of the records' partitions, content and order (_RecordDigest).
+    # Compared when the map task is replayed after its node was lost.
+    digest: str
     # First schema the task saw; types an empty partition's output.
     schema: Optional["pa.Schema"]
     # Disk sort runs only: the key sample and the run's totals. The chunk
@@ -260,15 +266,30 @@ class ShuffleFileServerAnomalyError(RuntimeError):
                                     exited, or ``ray.kill(actor, no_restart=True)``
                                     (the regroup operator's teardown).
     - ``ActorUnschedulableError`` -> pinned node is gone; ``soft=False`` blocks
-                                    relocation. Terminal at the shuffle layer;
-                                    an upstream lineage layer must re-execute
-                                    the mapper on healthy capacity.
+                                    relocation. The mappers must run again on
+                                    another node.
     - ``ValueError`` (from ``ray.get_actor``) -> actor name is not registered
                                                 (never created or gc'd).
     - The Flight fetch failed but the server's incarnation is unchanged and Ray
       RPC still works, which is often a network-configuration problem
       (``NetworkPolicy``, firewall, routing).
+
+    All but the last are raised as ``ShuffleMapOutputLostError``, from which a
+    reducer recovers if the node is really gone.
     """
+
+
+class ShuffleMapOutputLostError(ShuffleFileServerAnomalyError):
+    """The file server of a mapper node is gone, most likely with its node.
+
+    The reduce task asks the shuffle's ``ShuffleRecoveryCoordinator`` to replay
+    the node's map tasks. Terminal when there is no coordinator, or when it
+    finds the node alive.
+    """
+
+    def __init__(self, message: str, node_id: str = ""):
+        super().__init__(message)
+        self.node_id = node_id
 
 
 # =============================================================================
@@ -298,6 +319,33 @@ def _counts_to_array(counts: Dict[int, int], num_partitions: int) -> "np.ndarray
     for partition_id, n in counts.items():
         arr[partition_id] = n
     return arr
+
+
+class _RecordDigest:
+    """Digest of the records a map task writes: each partition's encoded frames
+    in write order, whatever the order partitions are flushed in.
+
+    Two attempts of a map task with equal digests are interchangeable, also
+    for a reducer replayed after some of its output was already consumed.
+    """
+
+    __slots__ = ("_crc_and_size",)
+
+    def __init__(self) -> None:
+        self._crc_and_size: Dict[int, Tuple[int, int]] = {}
+
+    def update(self, partition_id: int, frame: "pa.Buffer") -> None:
+        crc, size = self._crc_and_size.get(partition_id, (0, 0))
+        self._crc_and_size[partition_id] = (
+            zlib.crc32(memoryview(frame), crc),
+            size + frame.size,
+        )
+
+    def hexdigest(self) -> str:
+        digest = hashlib.blake2b(digest_size=16)
+        for partition_id, (crc, size) in sorted(self._crc_and_size.items()):
+            digest.update(struct.pack(">QQQ", partition_id, crc, size))
+        return digest.hexdigest()
 
 
 # Record header in a node partition file: a fixed magic, then (frame length
@@ -445,6 +493,7 @@ class _PartitionWriter:
         "_rows_per_partition",
         "_decoded_bytes_per_partition",
         "_combine_native_ok",
+        "_digest",
     )
 
     def __init__(
@@ -468,6 +517,7 @@ class _PartitionWriter:
         self._decoded_bytes_per_partition: Dict[int, int] = {}
         # Native combine is safe when there are no extension columns.
         self._combine_native_ok: Optional[bool] = None
+        self._digest = _RecordDigest()
 
     def _flush(self, partition_id: int) -> None:
         shards = self._staging.get(partition_id)
@@ -508,6 +558,7 @@ class _PartitionWriter:
                 "write or read syscall moves. Increase ``num_partitions`` or "
                 "reduce the upstream block size."
             )
+        self._digest.update(partition_id, buf)
         return _append_record(path, self._map_id, self._attempt_token, buf)
 
     def add_shard(self, partition_id: int, shard: pa.Table) -> None:
@@ -522,6 +573,10 @@ class _PartitionWriter:
     @property
     def index(self) -> Dict[int, List[Tuple[int, int]]]:
         return self._index
+
+    @property
+    def digest(self) -> str:
+        return self._digest.hexdigest()
 
     @property
     def rows_per_partition(self) -> Dict[int, int]:
@@ -647,7 +702,8 @@ class ShuffleFileServer:
 
     One per (shuffle, node), pinned with NodeAffinity. Created and owned by
     the driver-side ``DiskHashShuffleRegroupOp`` when the first mapper handle
-    from that node arrives, and killed in its teardown; survives individual
+    from that node arrives (or by the shuffle's ``ShuffleRecoveryCoordinator``,
+    for a node that only replayed map tasks), and killed in its teardown; survives individual
     map/reduce workers but not the driver."""
 
     def __init__(
@@ -683,6 +739,25 @@ class ShuffleFileServer:
                 self._run_indexes[name] = index
             ranges.append(key_range.chunk_range(index))
         return ranges
+
+
+def create_file_server(shuffle_id: str, node_id: str) -> "ray.actor.ActorHandle":
+    """Start the node-pinned ``ShuffleFileServer`` for one mapper node, owned by
+    the caller.
+
+    Named-actor creation registers the name with GCS synchronously, so a
+    reducer's ``ray.get_actor`` can never run ahead of it. The served directory
+    is the one the planner handed the mappers for this shuffle.
+    """
+    map_dir, _ = disk_shuffle_dirs(shuffle_id)
+    return ShuffleFileServer.options(  # pyrefly: ignore[missing-attribute]
+        name=_file_server_name(shuffle_id, node_id),
+        namespace=_SHUFFLE_FILE_SERVER_NAMESPACE,
+        max_restarts=-1,
+        max_task_retries=-1,
+        scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False),
+        num_cpus=0,
+    ).remote(map_dir)
 
 
 _DISK_SHUFFLE_CLEANUP_WAIT_TIMEOUT_S = 60.0
@@ -788,8 +863,9 @@ def _get_file_server(shuffle_id: str, node_id: str):
         )
     except ValueError as e:
         # Actor name isn't registered (never created or cleaned up)
-        raise ShuffleFileServerAnomalyError(
-            f"ShuffleFileServer on node {node_id} not found in namespace: {e}"
+        raise ShuffleMapOutputLostError(
+            f"ShuffleFileServer on node {node_id} not found in namespace: {e}",
+            node_id=node_id,
         ) from e
 
 
@@ -800,14 +876,16 @@ def _get_file_server_reply(ref: "ray.ObjectRef", node_id: str) -> Any:
     except ActorDiedError as e:
         # Ray restarts the actor on mid-life death, so an ActorDiedError
         # reaching us means init failure or external ray.kill.
-        raise ShuffleFileServerAnomalyError(
-            f"ShuffleFileServer on node {node_id} is dead: {e}"
+        raise ShuffleMapOutputLostError(
+            f"ShuffleFileServer on node {node_id} is dead: {e}",
+            node_id=node_id,
         ) from e
     except ActorUnschedulableError as e:
         # Pinned node is gone; soft=False can't relocate the actor.
-        raise ShuffleFileServerAnomalyError(
+        raise ShuffleMapOutputLostError(
             f"ShuffleFileServer on node {node_id} is unschedulable "
-            f"(node likely dead): {e}"
+            f"(node likely dead): {e}",
+            node_id=node_id,
         ) from e
 
 
@@ -888,10 +966,24 @@ class _PwriteSink:
         return bytes_written
 
 
+# A mapper node that vanishes (power loss, preemption) never closes its
+# connections, and gRPC does not notice, so every fetch has a deadline: a fixed
+# part, well past the time Ray takes to declare a node dead, plus the time the
+# request takes at a rate only an overloaded server falls below.
+_FETCH_TIMEOUT_BASE_S = 300.0
+_FETCH_TIMEOUT_BYTES_PER_S = MiB
+
+
+def _fetch_timeout_s(members: List["_FileRanges"]) -> float:
+    size = sum(length for m in members for _, length in m.ranges)
+    return _FETCH_TIMEOUT_BASE_S + size / _FETCH_TIMEOUT_BYTES_PER_S
+
+
 def _stream_members_flight(
     endpoint: _Endpoint,
     members: List[_FileRanges],
     sink: _PwriteSink,
+    timeout_s: Optional[float] = None,
 ) -> None:
     """Fetch ``members`` from ``endpoint`` in one Flight ``DoAction``,
     writing the result bodies straight into ``sink``.
@@ -907,7 +999,8 @@ def _stream_members_flight(
     body = json.dumps({"s": sources}).encode("utf-8")
     headers = get_auth_headers_if_auth_enabled({})
     options = flight.FlightCallOptions(
-        headers=[(k.encode(), v.encode()) for k, v in headers.items()]
+        timeout=timeout_s,
+        headers=[(k.encode(), v.encode()) for k, v in headers.items()],
     )
     with flight.connect(_grpc_location(host, port)) as client:
         for result in client.do_action(flight.Action("fetch", body), options):
@@ -930,7 +1023,9 @@ def _fetch_from_file_server(
 
     Retried (transport faults, caught by ``except flight.FlightError``):
       * ``FlightUnavailableError`` -- server down / restarting.
-      * ``FlightTimedOutError`` -- hung.
+      * ``FlightTimedOutError`` -- hung, or slower than ``_fetch_timeout_s``.
+        If the server still answers, it is only slow: retry with twice the time,
+        as often as it takes.
       * ``FlightCancelledError`` -- dropped mid-call.
       * ``FlightInternalError`` and any other transport ``FlightError``.
 
@@ -974,10 +1069,11 @@ def _fetch_from_file_server(
         return ep
 
     same_incarnation_retried = False
+    timeout_s = _fetch_timeout_s(members)
     while True:
         endpoint = _resolve()
         try:
-            _stream_members_flight(endpoint, members, out_file_obj)
+            _stream_members_flight(endpoint, members, out_file_obj, timeout_s)
             return
         except flight.FlightUnauthenticatedError as e:
             raise AuthenticationError(
@@ -996,6 +1092,14 @@ def _fetch_from_file_server(
             if fresh.incarnation != endpoint.incarnation:
                 same_incarnation_retried = False
                 logger.warning(f"node {node_id}: file server restarted, retrying")
+                continue
+
+            if isinstance(e, flight.FlightTimedOutError):
+                logger.warning(
+                    f"node {node_id}: fetch took over {timeout_s:.0f}s, retrying "
+                    "with twice the time"
+                )
+                timeout_s *= 2
                 continue
 
             if not same_incarnation_retried:
@@ -1060,18 +1164,43 @@ def handle_to_block(handle: "ShuffleHandle") -> pa.Table:
 
 
 def handle_from_block(block: pa.Table) -> "ShuffleHandle":
-    """Inverse of ``handle_to_block``; raises if ``block`` isn't a handle block."""
+    """Inverse of ``handle_to_block`` and ``handle_to_anchor_block``; raises if
+    ``block`` is neither."""
     if not (
         isinstance(block, pa.Table)
         and block.column_names == [_HANDLE_COLUMN]
-        and block.num_rows == 1
+        and block.num_rows in (1, 2)
     ):
         raise ValueError(
-            "Expected a one-row disk-shuffle handle block, got "
+            "Expected a disk-shuffle handle or anchor block, got "
             f"{type(block).__name__} with columns "
             f"{getattr(block, 'column_names', None)}"
         )
     return pickle.loads(block.column(0)[0].as_py())
+
+
+# Objects up to 100 KB live in their owner's memory
+# (``RAY_max_direct_call_object_size``); larger ones in the object store of the
+# node that made them.
+_MIN_ANCHOR_BYTES = 128 * 1024
+
+
+def handle_to_anchor_block(handle: "ShuffleHandle") -> pa.Table:
+    """Wrap ``handle`` in a map task's anchor block, a second row padding it so
+    that Ray keeps it in the object store of the node holding the files.
+
+    The anchor is then lost together with the files, and Ray replays the map
+    task to restore it. The restored anchor holds the replay's handle. See
+    ``ShuffleRecoveryCoordinator``.
+    """
+    payload = pickle.dumps(handle)
+    padding = bytes(max(0, _MIN_ANCHOR_BYTES - len(payload)))
+    return pa.table({_HANDLE_COLUMN: pa.array([payload, padding], pa.binary())})
+
+
+def is_anchor_metadata(metadata: "BlockMetadata") -> bool:
+    """Whether ``metadata`` is an anchor block's: a handle block has one row."""
+    return metadata.num_rows == 2
 
 
 class _PartitionInput(NamedTuple):

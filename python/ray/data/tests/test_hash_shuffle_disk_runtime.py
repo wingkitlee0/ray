@@ -239,6 +239,38 @@ def test_fetch_restart_retry(ray_start_regular_shared_2_cpus, tmp_path):
         os.close(fd)
 
 
+def test_fetch_from_slow_server_retries_with_more_time(tmp_path):
+    # A server that answers Ray but misses the fetch deadline is only slow, so
+    # the fetch goes on, unlike for other transport faults.
+    import pyarrow.flight as flight
+
+    shuffle_id, node_id = "slow-shuffle", "node-1"
+    _clear_endpoint_cache(shuffle_id, node_id)
+    timeouts = []
+
+    def fake_stream(endpoint, members, sink, timeout_s):
+        timeouts.append(timeout_s)
+        if len(timeouts) < 4:
+            raise flight.FlightTimedOutError("deadline")
+
+    fd, sink = _open_sink(tmp_path)
+    try:
+        with (
+            patch.object(_runtime, "_stream_members_flight", fake_stream),
+            patch.object(_runtime.ray, "get_actor", return_value=MagicMock()),
+            patch.object(
+                _runtime.ray, "get", lambda _ref: _Endpoint("127.0.0.1", 1, "A")
+            ),
+        ):
+            _fetch_from_file_server(
+                sink, shuffle_id, node_id, [_FileRanges(path="x", ranges=[(0, 4)])]
+            )
+        assert timeouts == [timeouts[0] * 2**i for i in range(4)]
+    finally:
+        _clear_endpoint_cache(shuffle_id, node_id)
+        os.close(fd)
+
+
 def test_fetch_same_incarnation_escalate(tmp_path):
     # Actor still reachable via Ray (same incarnation) but Flight keeps failing
     # → retry once, then ShuffleFileServerAnomalyError. Cannot SIGKILL this:
@@ -249,7 +281,7 @@ def test_fetch_same_incarnation_escalate(tmp_path):
     _clear_endpoint_cache(shuffle_id, node_id)
     stream_calls = {"n": 0}
 
-    def fake_stream(endpoint, members, sink):
+    def fake_stream(endpoint, members, sink, timeout_s):
         stream_calls["n"] += 1
         raise flight.FlightUnavailableError("down")
 

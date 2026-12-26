@@ -123,6 +123,8 @@ Once every writer task has finished, the operator starts a file server actor on 
 
 **Reduce.** Each reduce task owns one partition. It opens a Flight stream to every other node's file server and reads directly from disk on the node it runs on. Fetched records land in a local staging file, and the task decodes each node's records as soon as that fetch completes instead of waiting for all of them. It then runs the operation's reduce function, a join or a group-by for example, and emits output blocks.
 
+**Node loss.** Map output exists only on the node that wrote it. If that node is lost, Ray Data re-runs its map tasks, along with any upstream tasks they need, and the reduce tasks that read from the node fetch their partitions again. If a re-run map task writes different data than the first time and some output was already produced, the dataset fails instead of returning wrong rows, so keep the reads and functions before a shuffle deterministic. Recovery relies on Ray Core lineage reconstruction, so it isn't available when you turn that off for the job or set `max_retries=0` on the map tasks.
+
 Because a reducer fetches one file per node, the number of fetch locations and the amount of metadata the driver tracks grow with nodes times partitions, not map tasks times partitions. Ray Data writes the shuffle files under the node's temporary directory and deletes them when the shuffle completes.
 
 :::{warning}

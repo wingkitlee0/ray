@@ -28,17 +28,20 @@ from ray.data._internal.execution.interfaces.physical_operator import (
     OpTask,
     TaskExecDriverStats,
 )
+from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_recovery import (  # noqa: E501
+    ShuffleInputState,
+    ShuffleRecoveryPendingError,
+    create_recovery_coordinator,
+)
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_runtime import (  # noqa: E501
-    _SHUFFLE_FILE_SERVER_NAMESPACE,
-    ShuffleFileServer,
     ShuffleHandle,
-    _file_server_name,
     _NodeFile,
     _NodeTable,
     _RunFile,
     _RunTable,
-    disk_shuffle_dirs,
+    create_file_server,
     handle_from_block,
+    is_anchor_metadata,
     teardown_disk_shuffle,
 )
 from ray.data._internal.execution.operators.shuffle_operators.disk_shuffle_tasks import (  # noqa: E501
@@ -68,7 +71,6 @@ from ray.data._internal.stats import StatsDict
 from ray.data._internal.utils.transform_pyarrow import _create_empty_table
 from ray.data.block import BlockAccessor, BlockMetadata, BlockStats, TaskExecWorkerStats
 from ray.data.context import DataContext
-from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 if typing.TYPE_CHECKING:
     from ray.data._internal.execution.operators.map_transformer import MapTransformer
@@ -106,6 +108,11 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
     files. Owning them here (not as detached actors created by map tasks) ties
     their lifetime to the driver, so they cannot outlive the job, and no server
     is created for a node whose mappers never reported a handle.
+
+    Along with its handle, each writer returns an anchor block, from which Ray
+    can restore the writer's files if their node dies. The op keeps the anchor
+    refs until ``teardown`` and shares them with the shuffle's
+    ``ShuffleRecoveryCoordinator``, which it owns.
     """
 
     def __init__(
@@ -147,6 +154,15 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         # (shuffle_id, node_id) -> owned ShuffleFileServer handle, created on
         # the first handle from that node and killed in teardown.
         self._file_servers: Dict[Tuple[str, str], "ray.actor.ActorHandle"] = {}
+        # What recovering lost map output takes, per input.
+        self._node_by_map_id_by_input: List[Dict[int, str]] = [{} for _ in input_ops]
+        self._digest_by_map_id_by_input: List[Dict[int, str]] = [{} for _ in input_ops]
+        self._anchor_by_map_id_by_input: List[Dict[int, ObjectRef]] = [
+            {} for _ in input_ops
+        ]
+        self._recovery_coordinator: Optional["ray.actor.ActorHandle"] = None
+        self._recovery_coordinator_ready: Optional[ObjectRef] = None
+        self._reducers_announce_output: bool = False
         # Shuffle IDs are known at planning time, even if no mapper completes.
         self._planned_shuffle_ids = {
             logical_op.shuffle_id
@@ -169,6 +185,16 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         return self._partition_bytes_by_input
 
     @property
+    def recovery_coordinator(self) -> Optional["ray.actor.ActorHandle"]:
+        """The actor restoring map output lost with its node, once inputs arrived."""
+        return self._recovery_coordinator
+
+    @property
+    def reducers_announce_output(self) -> bool:
+        """Whether reducers ask the coordinator before they emit output."""
+        return self._reducers_announce_output
+
+    @property
     def partition_sizes_exact(self) -> bool:
         """Whether the row counts in the emitted bundles are exact, so that a
         zero-row partition can be answered without a reduce task."""
@@ -184,6 +210,12 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         return True
 
     def _add_input_inner(self, refs: RefBundle, input_index: int) -> None:
+        if self._recovery_coordinator is None:
+            # While the writers still run, so that it is up for the reduce.
+            self._recovery_coordinator = create_recovery_coordinator()
+            self._recovery_coordinator_ready = (
+                self._recovery_coordinator.__ray_ready__.remote()
+            )
         self._pending_handles.append((refs, input_index))
         self._metrics.on_input_queued(refs, input_index=input_index)
 
@@ -192,16 +224,29 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         pending = self._pending_handles
         if not pending:
             return
-        handle_refs = [
-            (entry.ref, input_index)
-            for refs, input_index in pending
-            for entry in refs.blocks
-        ]
+        handle_refs: List[Tuple[ObjectRef, int]] = []
+        # A writer's handle and anchor are returns of the same task.
+        anchor_by_task_id: Dict[ray.TaskID, ObjectRef] = {}
+        for refs, input_index in pending:
+            for entry in refs.blocks:
+                ref = typing.cast(ObjectRef, entry.ref)
+                if is_anchor_metadata(entry.metadata):
+                    anchor_by_task_id[ref.task_id()] = ref
+                else:
+                    handle_refs.append((ref, input_index))
         handle_blocks = ray.get(  # pyrefly: ignore[no-matching-overload]
             [ref for ref, _ in handle_refs]
         )
-        for handle_block, (_, input_index) in zip(handle_blocks, handle_refs):
+        for handle_block, (ref, input_index) in zip(handle_blocks, handle_refs):
             handle = handle_from_block(handle_block)
+            map_id = int(handle["map_id"])
+            self._node_by_map_id_by_input[input_index][map_id] = handle["node_id"]
+            self._digest_by_map_id_by_input[input_index][map_id] = handle.get(
+                "digest", ""
+            )
+            anchor = anchor_by_task_id.get(ref.task_id())
+            if anchor is not None:
+                self._anchor_by_map_id_by_input[input_index][map_id] = anchor
             self._record_handle(handle, input_index)
             self._fold_file_sizes(handle, input_index)
         # Everything the handles say is folded in; drop the blocks so the
@@ -246,29 +291,9 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         shuffle_id = handle.get("shuffle_id")
         node_id = handle.get("node_id")
         if shuffle_id and node_id and (shuffle_id, node_id) not in self._file_servers:
-            self._file_servers[(shuffle_id, node_id)] = self._create_file_server(
+            self._file_servers[(shuffle_id, node_id)] = create_file_server(
                 shuffle_id, node_id
             )
-
-    @staticmethod
-    def _create_file_server(shuffle_id: str, node_id: str) -> "ray.actor.ActorHandle":
-        """Start the owned, node-pinned ``ShuffleFileServer`` for one mapper node.
-
-        Named-actor creation registers the name with GCS synchronously, so a
-        reducer's ``ray.get_actor`` can never run ahead of it; the actor's
-        startup overlaps the rest of the handle fold and the reduce's task
-        launch. The served directory is the one the planner handed the
-        mappers for this shuffle.
-        """
-        map_dir, _ = disk_shuffle_dirs(shuffle_id)
-        return ShuffleFileServer.options(  # pyrefly: ignore[missing-attribute]
-            name=_file_server_name(shuffle_id, node_id),
-            namespace=_SHUFFLE_FILE_SERVER_NAMESPACE,
-            max_restarts=-1,
-            max_task_retries=-1,
-            scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False),
-            num_cpus=0,
-        ).remote(map_dir)
 
     def all_inputs_done(self) -> None:
         super().all_inputs_done()
@@ -306,6 +331,7 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
     def _emit_partition_bundles(self, tables: List[ray.ObjectRef]) -> None:
         """Emit one bundle per partition whose entries point at ``tables``,
         one per input, with the partition's row and byte estimates."""
+        self._start_recovery_coordinator(tables)
         for partition_id in range(self._num_partitions):
             entries = tuple(
                 BlockEntry(
@@ -328,6 +354,37 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
             )
             self._output_queue.append(bundle)
             self._metrics.on_output_queued(bundle)
+
+    def _start_recovery_coordinator(self, tables: List[ray.ObjectRef]) -> None:
+        assert self._recovery_coordinator is not None
+        # Waiting for the actor to start would dominate a small shuffle.
+        ready, _ = ray.wait(
+            [self._recovery_coordinator_ready], timeout=0, fetch_local=False
+        )
+        self._reducers_announce_output = bool(ready)
+        # The reduce answers these itself, from the row counts in the handles.
+        has_exact_empty_partition = (
+            self.num_inputs == 1
+            and self.partition_sizes_exact
+            and bool(np.any(self._partition_rows_by_input[0] == 0))
+        )
+        self._recovery_coordinator.start.remote(
+            [
+                ShuffleInputState(
+                    table_ref=table_ref,
+                    node_by_map_id=node_by_map_id,
+                    digest_by_map_id=digest_by_map_id,
+                    anchor_by_map_id=anchor_by_map_id,
+                )
+                for table_ref, node_by_map_id, digest_by_map_id, anchor_by_map_id in zip(
+                    tables,
+                    self._node_by_map_id_by_input,
+                    self._digest_by_map_id_by_input,
+                    self._anchor_by_map_id_by_input,
+                )
+            ],
+            emitted=has_exact_empty_partition or not self._reducers_announce_output,
+        )
 
     def has_next(self) -> bool:
         return len(self._output_queue) > 0
@@ -369,6 +426,13 @@ class DiskHashShuffleRegroupOp(PhysicalOperator):
         completion_refs: Tuple[ObjectRef, ...] = (),
     ) -> None:
         """Kill the owned file servers and remove the mappers' shuffle files."""
+        # The coordinator first, so that it creates no more servers. Its own
+        # servers die with it.
+        if self._recovery_coordinator is not None:
+            ray.kill(self._recovery_coordinator, no_restart=True)
+            self._recovery_coordinator = None
+        # Dropping the anchors also stops Ray from replaying lost writers.
+        self._anchor_by_map_id_by_input = [{} for _ in range(self.num_inputs)]
         # ``no_restart=True`` goes through GCS DestroyActor, overriding
         # ``max_restarts=-1``.
         for server in self._file_servers.values():
@@ -623,6 +687,8 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
         remote_args: Dict[str, Any] = {
             "num_cpus": self._DEFAULT_SHUFFLE_REDUCE_TASK_NUM_CPUS,
             "scheduling_strategy": "SPREAD",
+            # As for map tasks: losing nodes must not use up the retries.
+            "max_retries": -1,
         }
         if memory_estimate > 0:
             remote_args["memory"] = memory_estimate
@@ -634,6 +700,13 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
         remote_args.update(user_args)
         if user_runtime_env is not None:
             remote_args["runtime_env"] = user_runtime_env
+        # Raised by a task that waits for lost map output to be restored.
+        retry_exceptions = remote_args.get("retry_exceptions", False)
+        if retry_exceptions is not True:
+            remote_args["retry_exceptions"] = [
+                *(retry_exceptions or []),
+                ShuffleRecoveryPendingError,
+            ]
         remote_args["name"] = self.name
         remote_args["num_returns"] = "streaming"
         remote_args = merge_label_selector(
@@ -702,6 +775,8 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
             )
             map_task_context.kwargs.update(self._fused_output_map_task_kwargs)
 
+        regroup_op = self.input_dependencies[0]
+        assert isinstance(regroup_op, DiskHashShuffleRegroupOp)
         block_gen = _disk_shuffle_reduce_task.options(**reduce_options).remote(
             *table_refs,  # pyrefly: ignore[bad-argument-type]
             partition_id=partition_id,
@@ -712,6 +787,8 @@ class DiskHashShuffleReduceOp(PhysicalOperator):
             map_task_context=map_task_context,
             data_context=self.data_context,
             emit_empty_partition=self._emit_empty_partitions,
+            recovery_coordinator=regroup_op.recovery_coordinator,
+            announce_output=regroup_op.reducers_announce_output,
         )
 
         data_task = DataOpTask(
